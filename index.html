@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#007aff">
+    <link rel="apple-touch-icon" href="icon-512.png">
+    <title>画像軽量化ツール</title>
+    <link rel="manifest" href="./manifest.json">
+    <style>
+        :root {
+            --primary: #007aff;
+            --bg: #000000;
+            --surface: #1c1c1e;
+            --text: #ffffff;
+            --accent: #32d74b;
+        }
+
+        * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+        body {
+            margin: 0;
+            padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+            font-family: -apple-system, sans-serif;
+            background-color: var(--bg);
+            color: var(--text);
+            overscroll-behavior: none;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        header {
+            padding: 12px;
+            text-align: center;
+            background: var(--surface);
+            font-size: 0.9rem;
+            border-bottom: 1px solid #38383a;
+        }
+
+        main {
+            flex: 1;
+            position: relative;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background-image: radial-gradient(#333 1px, transparent 1px);
+            background-size: 20px 20px;
+        }
+
+        #editor-container {
+            position: relative;
+            max-width: 100%;
+            max-height: 100%;
+            touch-action: none;
+        }
+
+        canvas {
+            display: block;
+            max-width: 100%;
+            max-height: 100%;
+            box-shadow: 0 0 20px rgba(0,0,0,0.5);
+        }
+
+        #crop-overlay {
+            position: absolute;
+            border: 2px solid var(--accent);
+            background: rgba(50, 215, 75, 0.1);
+            pointer-events: none;
+            display: none;
+        }
+
+        .ui-panel {
+            background: var(--surface);
+            padding: 16px 20px;
+            border-radius: 20px 20px 0 0;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .slider-group {
+            display: grid;
+            grid-template-columns: 80px 1fr 50px;
+            align-items: center;
+            font-size: 13px;
+            gap: 10px;
+        }
+
+        input[type="range"] { width: 100%; height: 28px; }
+
+        .button-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+        }
+
+        button {
+            background: var(--primary);
+            color: white;
+            border: none;
+            padding: 12px;
+            border-radius: 12px;
+            font-size: 14px;
+            font-weight: 600;
+            transition: opacity 0.2s;
+        }
+
+        button:active { opacity: 0.7; }
+        button:disabled { background: #3a3a3c; color: #777; }
+        button.secondary { background: #3a3a3c; }
+        
+        #btnSave { background: var(--accent); color: #000; grid-column: span 2; margin-top: 4px; padding: 16px; font-size: 16px; }
+
+        .status-info {
+            text-align: center;
+            font-size: 11px;
+            color: #8e8e93;
+            display: flex;
+            justify-content: space-between;
+        }
+
+        .hidden { display: none; }
+    </style>
+</head>
+<body>
+
+<header id="header-title">画像を読み込んでください</header>
+
+<main id="viewport">
+    <div id="editor-container">
+        <canvas id="sourceCanvas"></canvas>
+        <div id="crop-overlay"></div>
+    </div>
+</main>
+
+<section class="ui-panel">
+    <div class="status-info">
+        <span id="modeText">モード: 全体出力</span>
+        <span id="fileInfo">サイズ: -- KB</span>
+    </div>
+
+    <div class="slider-group">
+        <span>出力横幅</span>
+        <input type="range" id="widthRange" min="300" max="1440" step="10" value="800">
+        <span id="widthVal">800px</span>
+    </div>
+    
+    <div class="slider-group">
+        <span>圧縮率</span>
+        <input type="range" id="qualityRange" min="0.05" max="0.95" step="0.05" value="0.6">
+        <span id="qualityVal">60%</span>
+    </div>
+
+    <div class="button-grid">
+        <button type="button" class="secondary" id="btnLoad">画像を選択</button>
+        <button type="button" class="secondary" id="btnReset" disabled>全体に戻す</button>
+        <button type="button" id="btnSave" disabled>JPG変換して保存</button>
+    </div>
+</section>
+
+<input type="file" id="fileInput" accept="image/*" class="hidden">
+
+<script>
+    // サービスワーカーの登録
+    if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+            navigator.serviceWorker.register('./sw.js')
+                .then(reg => console.log('SW registered'))
+                .catch(err => console.error('SW registration failed', err));
+        });
+    }
+
+    const sourceCanvas = document.getElementById('sourceCanvas');
+    const ctx = sourceCanvas.getContext('2d');
+    const overlay = document.getElementById('crop-overlay');
+    const fileInput = document.getElementById('fileInput');
+    const btnLoad = document.getElementById('btnLoad');
+    const btnReset = document.getElementById('btnReset');
+    const btnSave = document.getElementById('btnSave');
+    const fileInfo = document.getElementById('fileInfo');
+    const modeText = document.getElementById('modeText');
+    const headerTitle = document.getElementById('header-title');
+    
+    let img = new Image();
+    let isDragging = false;
+    let startX, startY;
+    let cropRect = { x: 0, y: 0, w: 0, h: 0 };
+    let isCropped = false;
+
+    btnLoad.addEventListener('click', () => fileInput.click());
+
+    fileInput.addEventListener('change', (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (re) => {
+            img.onload = () => {
+                headerTitle.textContent = "ドラッグで範囲選択、そのままなら全体";
+                resetToFull();
+            };
+            img.src = re.target.result;
+        };
+        reader.readAsDataURL(file);
+    });
+
+    function resetToFull() {
+        if (!img.src) return;
+        sourceCanvas.width = img.width;
+        sourceCanvas.height = img.height;
+        ctx.drawImage(img, 0, 0);
+        
+        cropRect = { x: 0, y: 0, w: img.width, h: img.height };
+        isCropped = false;
+        overlay.style.display = 'none';
+        btnReset.disabled = true;
+        btnSave.disabled = false;
+        modeText.textContent = "モード: 全体出力";
+        updateEstimate();
+    }
+
+    btnReset.addEventListener('click', resetToFull);
+
+    const startSelect = (e) => {
+        if (!img.src) return;
+        isDragging = true;
+        const rect = sourceCanvas.getBoundingClientRect();
+        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+        
+        startX = (clientX - rect.left) * (sourceCanvas.width / rect.width);
+        startY = (clientY - rect.top) * (sourceCanvas.height / rect.height);
+        
+        overlay.style.display = 'block';
+    };
+
+    const moveSelect = (e) => {
+        if (!isDragging) return;
+        const rect = sourceCanvas.getBoundingClientRect();
+        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+
+        const currentX = (clientX - rect.left) * (sourceCanvas.width / rect.width);
+        const currentY = (clientY - rect.top) * (sourceCanvas.height / rect.height);
+
+        cropRect.x = Math.max(0, Math.min(startX, currentX));
+        cropRect.y = Math.max(0, Math.min(startY, currentY));
+        cropRect.w = Math.min(sourceCanvas.width - cropRect.x, Math.abs(startX - currentX));
+        cropRect.h = Math.min(sourceCanvas.height - cropRect.y, Math.abs(startY - currentY));
+
+        const scale = rect.width / sourceCanvas.width;
+        overlay.style.left = (cropRect.x * scale) + 'px';
+        overlay.style.top = (cropRect.y * scale) + 'px';
+        overlay.style.width = (cropRect.w * scale) + 'px';
+        overlay.style.height = (cropRect.h * scale) + 'px';
+        
+        isCropped = true;
+        modeText.textContent = "モード: 範囲選択";
+        btnReset.disabled = false;
+        updateEstimate();
+    };
+
+    const endSelect = () => { isDragging = false; };
+
+    sourceCanvas.addEventListener('mousedown', startSelect);
+    window.addEventListener('mousemove', moveSelect);
+    window.addEventListener('mouseup', endSelect);
+    sourceCanvas.addEventListener('touchstart', startSelect, {passive: false});
+    window.addEventListener('touchmove', moveSelect, {passive: false});
+    window.addEventListener('touchend', endSelect);
+
+    const wRange = document.getElementById('widthRange');
+    const qRange = document.getElementById('qualityRange');
+
+    wRange.addEventListener('input', () => {
+        document.getElementById('widthVal').textContent = wRange.value + 'px';
+        updateEstimate();
+    });
+    qRange.addEventListener('input', () => {
+        document.getElementById('qualityVal').textContent = Math.round(qRange.value * 100) + '%';
+        updateEstimate();
+    });
+
+    function updateEstimate() {
+        if (img.src) {
+            calculateBlob(blob => {
+                fileInfo.textContent = `推定: ${(blob.size / 1024).toFixed(1)} KB`;
+            });
+        }
+    }
+
+    function calculateBlob(callback) {
+        const offCanvas = document.createElement('canvas');
+        const offCtx = offCanvas.getContext('2d');
+        
+        const targetW = parseInt(wRange.value);
+        const scale = targetW / cropRect.w;
+        const targetH = cropRect.h * scale;
+
+        offCanvas.width = targetW;
+        offCanvas.height = targetH;
+
+        offCtx.drawImage(img, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, targetW, targetH);
+        offCanvas.toBlob(callback, 'image/jpeg', parseFloat(qRange.value));
+    }
+
+    btnSave.addEventListener('click', () => {
+        calculateBlob(blob => {
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `optimized_${Date.now()}.jpg`;
+            link.click();
+            URL.revokeObjectURL(url);
+        });
+    });
+</script>
+</body>
+</html>
